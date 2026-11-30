@@ -9,6 +9,7 @@ import json
 import ssl
 from collections.abc import Sequence
 from dataclasses import field
+from pathlib import Path
 from typing import Any, Literal, get_args
 
 import vllm.envs as envs
@@ -468,6 +469,16 @@ def make_arg_parser(parser: FlexibleArgumentParser) -> FlexibleArgumentParser:
         help="Run in headless mode. See multi-node data parallel "
         "documentation for more details.",
     )
+    parser.add_argument(
+        "--dump-config",
+        metavar="PATH",
+        type=str,
+        default=None,
+        help=(
+            "Write resolved serve configuration to a YAML file that can be "
+            "loaded with --config."
+        ),
+    )
     # Internal: the Rust frontend's managed `serve` passes its local handshake
     # endpoint so that headless engines also handshake with it.
     parser.add_argument(
@@ -611,6 +622,10 @@ def validate_parsed_serve_args(args: argparse.Namespace):
         )
 
         validate_multi_port_external_lb_args(args)
+    if (dump_config := getattr(args, "dump_config", None)) is not None and Path(
+        dump_config
+    ).suffix.lower() not in (".yaml", ".yml"):
+        raise ValueError("--dump-config must be a .yaml or .yml file")
 
 
 def create_parser_for_docs() -> FlexibleArgumentParser:

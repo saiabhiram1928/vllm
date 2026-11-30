@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
+import enum
 import os
 from argparse import Namespace
 from logging import Logger
+from pathlib import Path
 from string import Template
 from typing import Any
 
+import yaml
+
 from vllm import EngineArgs, envs
+from vllm.config import VllmConfig
 from vllm.logger import current_formatter_type, init_logger
 
 logger = init_logger(__name__)
@@ -126,6 +131,47 @@ def jsonify_non_default_args(
             non_default_args.pop(key, None)
 
     return {key: _jsonify_arg_value(value) for key, value in non_default_args.items()}
+
+
+def remove_sensitive_keys(value: dict) -> Any:
+    if isinstance(value, enum.Enum):
+        return remove_sensitive_keys(value.value)
+    if isinstance(value, os.PathLike):
+        return os.fspath(value)
+    if isinstance(value, str):
+        return str(value)
+    if value is None or isinstance(value, bool | int | float):
+        return value
+    if isinstance(value, dict):
+        cleaned = {}
+        for key, items in value.items():
+            if str(key) in _SENSITIVE_ARG_FIELDS:
+                continue
+            cleaned[str(key)] = remove_sensitive_keys(items)
+        return cleaned
+    if isinstance(value, tuple | list):
+        return [remove_sensitive_keys(item) for item in value]
+    if isinstance(value, set | frozenset):
+        return [remove_sensitive_keys(item) for item in sorted(value, key=str)]
+    if value is None or isinstance(value, bool | int | float | str):
+        return value
+    if (model_dump := getattr(value, "model_dump", None)) is not None:
+        return remove_sensitive_keys(model_dump(mode="json"))
+    if (to_dict := getattr(value, "dict", None)) is not None:
+        return remove_sensitive_keys(to_dict())
+    return repr(value)
+
+
+def generate_dump_config(vllm_config: VllmConfig, path: str) -> None:
+    """Write a resolved VllmConfig to a YAML file."""
+    _config_path = Path(path)
+
+    config = _jsonify_arg_value(vllm_config)
+    if not isinstance(config, dict):
+        raise TypeError("Resolved VllmConfig did not serialize to a dictionary")
+    config = remove_sensitive_keys(config)
+    _config_path.parent.mkdir(parents=True, exist_ok=True)
+    _config_path.write_text(yaml.safe_dump(config, sort_keys=False))
 
 
 def cli_env_setup():

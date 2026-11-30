@@ -16,6 +16,7 @@ import vllm.envs as envs
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.common.cli_args import init_parser_plugin
+from vllm.entrypoints.common.startup import generate_dump_config
 from vllm.logger import configure_logging_from_args, init_logger
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.system_utils import decorate_logs
@@ -61,6 +62,7 @@ async def build_async_engine_client(
         engine_args,
         usage_context=usage_context,
         client_config=client_config,
+        dump_config_path=getattr(args, "dump_config", None),
     ) as engine:
         yield engine
 
@@ -71,6 +73,7 @@ async def build_async_engine_client_from_engine_args(
     *,
     usage_context: UsageContext = UsageContext.OPENAI_API_SERVER,
     client_config: dict[str, Any] | None = None,
+    dump_config_path: str | None = None,
 ) -> AsyncGenerator[EngineClient]:
     """Create EngineClient, either:
         - in-process using the AsyncLLMEngine Directly
@@ -80,6 +83,9 @@ async def build_async_engine_client_from_engine_args(
     """
     # Create the EngineConfig (determines if we can use V1).
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+
+    if dump_config_path is not None:
+        generate_dump_config(vllm_config, dump_config_path)
 
     from vllm.v1.engine.async_llm import AsyncLLM
 
