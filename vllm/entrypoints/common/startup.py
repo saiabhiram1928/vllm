@@ -12,7 +12,6 @@ from typing import Any
 import yaml
 
 from vllm import EngineArgs, envs
-from vllm.config import VllmConfig
 from vllm.logger import current_formatter_type, init_logger
 
 logger = init_logger(__name__)
@@ -133,45 +132,132 @@ def jsonify_non_default_args(
     return {key: _jsonify_arg_value(value) for key, value in non_default_args.items()}
 
 
-def remove_sensitive_keys(value: dict) -> Any:
+_DUMP_KEYS = _SENSITIVE_ARG_FIELDS | {
+    "s3_access_key_id",
+    "s3_secret_access_key",
+    "mm_shm_cache_buffer_name",
+    "master_addr",
+    "master_port",
+    "node_rank",
+    "data_parallel_rank",
+    "data_parallel_start_rank",
+    "data_parallel_address",
+    "data_parallel_rpc_port",
+}
+
+
+_DUMP_RESOLVED_FIELDS = frozenset(
+    {
+        "max_num_batched_tokens",
+        "max_num_seqs",
+        "enable_chunked_prefill",
+        "enable_prefix_caching",
+    }
+)
+
+
+def _to_yaml_value(value: Any) -> Any:
+    import torch
+
     if isinstance(value, enum.Enum):
-        return remove_sensitive_keys(value.value)
+        return _to_yaml_value(value.value)
+    if isinstance(value, torch.dtype):
+        return str(value).removeprefix("torch.")
     if isinstance(value, os.PathLike):
         return os.fspath(value)
-    if isinstance(value, str):
-        return str(value)
-    if value is None or isinstance(value, bool | int | float):
-        return value
-    if isinstance(value, dict):
-        cleaned = {}
-        for key, items in value.items():
-            if str(key) in _SENSITIVE_ARG_FIELDS:
-                continue
-            cleaned[str(key)] = remove_sensitive_keys(items)
-        return cleaned
-    if isinstance(value, tuple | list):
-        return [remove_sensitive_keys(item) for item in value]
-    if isinstance(value, set | frozenset):
-        return [remove_sensitive_keys(item) for item in sorted(value, key=str)]
     if value is None or isinstance(value, bool | int | float | str):
         return value
+    if isinstance(value, dict):
+        return {
+            str(key): _to_yaml_value(item)
+            for key, item in value.items()
+            if str(key) not in _DUMP_KEYS
+        }
+    if isinstance(value, tuple | list):
+        return [_to_yaml_value(item) for item in value]
+    if isinstance(value, set | frozenset):
+        return sorted((_to_yaml_value(item) for item in value), key=str)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _to_yaml_value(
+            {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}
+        )
     if (model_dump := getattr(value, "model_dump", None)) is not None:
-        return remove_sensitive_keys(model_dump(mode="json"))
-    if (to_dict := getattr(value, "dict", None)) is not None:
-        return remove_sensitive_keys(to_dict())
-    return repr(value)
+        return _to_yaml_value(model_dump(mode="json"))
+    raise TypeError(f"Cannot write {type(value).__name__} to a config file")
 
 
-def generate_dump_config(vllm_config: VllmConfig, path: str) -> None:
-    """Write a resolved VllmConfig to a YAML file."""
-    _config_path = Path(path)
+def _diff_from_default(value: Any, default: Any) -> Any:
+    """Keep only the nested keys of `value` that differ from `default`."""
+    if isinstance(value, dict) and isinstance(default, dict):
+        return {
+            key: _diff_from_default(item, default.get(key))
+            for key, item in value.items()
+            if item != default.get(key)
+        }
+    return value
 
-    config = _jsonify_arg_value(vllm_config)
-    if not isinstance(config, dict):
-        raise TypeError("Resolved VllmConfig did not serialize to a dictionary")
-    config = remove_sensitive_keys(config)
-    _config_path.parent.mkdir(parents=True, exist_ok=True)
-    _config_path.write_text(yaml.safe_dump(config, sort_keys=False))
+
+def generate_dump_config(
+    user_args: EngineArgs, resolved_args: EngineArgs, path: str
+) -> None:
+    """Write the engine arguments to a YAML file that `--config` can load.
+
+    Arguments the user set are written as given. Of the arguments the user left
+    unset, only `_DUMP_RESOLVED_FIELDS` are written, with the values
+    `create_engine_config` filled in. Everything else is resolved again on
+    reload.
+
+    Args:
+        user_args: Copy of the engine arguments taken before
+            `create_engine_config`.
+        resolved_args: The same engine arguments after `create_engine_config`.
+        path: The `.yaml` or `.yml` file to write.
+
+    """
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    parser = type(user_args).add_cli_args(FlexibleArgumentParser())
+    actions = {action.dest: action for action in parser._actions}
+    defaults = type(user_args)(model=user_args.model)
+
+    dump: dict[str, Any] = {}
+    for field in dataclasses.fields(user_args):
+        name = field.name
+        action = actions.get(name)
+        if action is None or not action.option_strings or name in _DUMP_KEYS:
+            continue
+
+        value = getattr(user_args, name)
+        if value is None and name in _DUMP_RESOLVED_FIELDS:
+            value = getattr(resolved_args, name)
+        try:
+            value = _to_yaml_value(value)
+            default = _to_yaml_value(getattr(defaults, name))
+        except TypeError as e:
+            logger.warning("Not writing %s to %s: %s", name, path, e)
+            continue
+        if value in (None, "", [], {}) or (value == default and name != "model"):
+            continue
+
+        flag, *other_flags = action.option_strings
+        if value is False:
+            negative = next((f for f in other_flags if f.startswith("--")), None)
+            if negative is None:
+                logger.warning(
+                    "Not writing %s=False to %s: %s has no negative flag",
+                    name,
+                    path,
+                    flag,
+                )
+                continue
+            dump[negative.removeprefix("--")] = True
+        else:
+            dump[flag.removeprefix("--")] = _diff_from_default(value, default)
+
+    config_path = Path(path)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(yaml.safe_dump(dump, sort_keys=False))
+    logger.info("Wrote engine config to %s", config_path)
 
 
 def cli_env_setup():

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import copy
 import multiprocessing
 import multiprocessing.forkserver as forkserver
 import os
@@ -81,11 +82,11 @@ async def build_async_engine_client_from_engine_args(
 
     Returns the Client or None if the creation failed.
     """
-    # Create the EngineConfig (determines if we can use V1).
+    # Snapshot before `create_engine_config`, which fills in unset arguments.
+    user_args = copy.deepcopy(engine_args) if dump_config_path else None
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
-
-    if dump_config_path is not None:
-        generate_dump_config(vllm_config, dump_config_path)
+    if user_args is not None and dump_config_path is not None:
+        generate_dump_config(user_args, engine_args, dump_config_path)
 
     from vllm.v1.engine.async_llm import AsyncLLM
 
