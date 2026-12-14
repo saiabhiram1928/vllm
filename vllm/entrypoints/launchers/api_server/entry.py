@@ -17,7 +17,7 @@ import vllm.envs as envs
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.common.cli_args import init_parser_plugin
-from vllm.entrypoints.common.startup import generate_dump_config
+from vllm.entrypoints.common.dump_config import generate_dump_config
 from vllm.logger import configure_logging_from_args, init_logger
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.system_utils import decorate_logs
@@ -86,7 +86,7 @@ async def build_async_engine_client_from_engine_args(
     user_args = copy.deepcopy(engine_args) if dump_config_path else None
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
     if user_args is not None and dump_config_path is not None:
-        generate_dump_config(user_args, engine_args, dump_config_path)
+        generate_dump_config(user_args, vllm_config, dump_config_path)
 
     from vllm.v1.engine.async_llm import AsyncLLM
 
